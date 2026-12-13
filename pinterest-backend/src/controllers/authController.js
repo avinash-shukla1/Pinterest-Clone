@@ -1,137 +1,122 @@
+import { randomInt, createHmac } from "node:crypto";
 import User from "../models/User.js";
-import bcrypt from "bcrypt";
+import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 
-// Helper function to generate JWT string
-const generateToken = (id) => {
-  return jwt.sign({ id }, process.env.JWT_SECRET, {
-    expiresIn: "30d",
-  });
-};
+const emailOf = (value) =>
+  typeof value === "string" &&
+  value.length <= 254 &&
+  /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim())
+    ? value.trim().toLowerCase()
+    : "";
+const localCodes = () =>
+  process.env.DEV_OTP === "true" && process.env.NODE_ENV !== "production";
+const digest = (email, code) =>
+  createHmac("sha256", process.env.JWT_SECRET)
+    .update(email + ":" + code)
+    .digest("hex");
+function session({ _id, username, email, profilePic }) {
+  return {
+    _id,
+    username,
+    email,
+    profilePic,
+    token: jwt.sign({ id: _id }, process.env.JWT_SECRET, { expiresIn: "24h" }),
+  };
+}
+const invalid = (res) =>
+  res.status(401).json({ message: "Check your sign-in details." });
+const unavailable = (res) =>
+  res.status(500).json({ message: "Account service unavailable." });
 
-// @desc    Register new user
-// @route   POST /api/auth/register
-// @access  Public
-export const registerUser = async (req, res) => {
-  try {
-    const { username, email, password } = req.body;
-
-    // Check if user exists
-    const userExists = await User.findOne({ email });
-    if (userExists) {
-      return res.status(400).json({ message: "User already exists" });
-    }
-
-    // Hash password
-    const salt = await bcrypt.genSalt(10);
-    const hashedPassword = await bcrypt.hash(password, salt);
-
-    // Create user
-    const user = await User.create({
-      username,
-      email,
-      password: hashedPassword,
-    });
-
-    if (user) {
-      res.status(201).json({
-        _id: user._id,
-        username: user.username,
-        email: user.email,
-        profilePic: user.profilePic,
-        token: generateToken(user._id),
+export async function registerUser(req, res) {
+  const { password, username } = req.body || {};
+  const email = emailOf(req.body?.email);
+  if (
+    !email ||
+    typeof username !== "string" ||
+    !/^[\w.-]{3,32}$/.test(username) ||
+    typeof password !== "string" ||
+    password.length < 8 ||
+    Buffer.byteLength(password) > 72
+  )
+    return res
+      .status(400)
+      .json({
+        message:
+          "Choose a 3–32 character handle and an 8+ character password (up to 72 bytes).",
       });
-    } else {
-      res.status(400).json({ message: "Invalid user data" });
-    }
-  } catch (error) {
-    res.status(500).json({ message: error.message });
-  }
-};
-
-// @desc    Request OTP for Login
-// @route   POST /api/auth/login
-// @access  Public
-export const requestOtp = async (req, res) => {
   try {
-    const { email } = req.body;
-
-    // Check for user email
-    const user = await User.findOne({ email });
-
-    if (!user) {
-      return res.status(404).json({ message: "User not found with this email" });
-    }
-
-    // Generate 6 digit OTP
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    
-    // Save to user
-    user.otp = otp;
-    user.otpExpires = Date.now() + 10 * 60 * 1000; // 10 mins
-    await user.save();
-
-    // Print OTP to terminal as requested
-    console.log(`\n=========================================`);
-    console.log(`🔑 OTP for ${email} is: ${otp}`);
-    console.log(`=========================================\n`);
-
-    res.json({ message: "OTP sent to terminal successfully!", email });
-  } catch (error) {
-    res.status(500).json({ message: error.message });
-  }
-};
-
-// @desc    Verify OTP and login
-// @route   POST /api/auth/verify-otp
-// @access  Public
-export const verifyOtp = async (req, res) => {
-  try {
-    const { email, otp } = req.body;
-
-    const user = await User.findOne({ email });
-
-    if (!user) {
-      return res.status(404).json({ message: "User not found" });
-    }
-
-    if (user.otp !== otp) {
-      return res.status(400).json({ message: "Invalid OTP" });
-    }
-
-    if (user.otpExpires < Date.now()) {
-      return res.status(400).json({ message: "OTP has expired" });
-    }
-
-    // Clear OTP after successful login
-    user.otp = undefined;
-    user.otpExpires = undefined;
-    await user.save();
-
-    res.json({
-      _id: user._id,
-      username: user.username,
-      email: user.email,
-      profilePic: user.profilePic,
-      token: generateToken(user._id),
+    const user = await User.create({
+      email,
+      username,
+      password: await bcrypt.hash(password, 12),
     });
-  } catch (error) {
-    res.status(500).json({ message: error.message });
+    res.status(201).json(session(user));
+  } catch (e) {
+    if (e.code === 11000)
+      return res
+        .status(409)
+        .json({ message: "That email or handle is already registered." });
+    unavailable(res);
   }
-};
+}
 
-// @desc    Get user profile data (Protected Route example)
-// @route   GET /api/auth/profile
-// @access  Private
-export const getUserProfile = async (req, res) => {
+export async function login(req, res) {
+  const email = emailOf(req.body?.email),
+    password = req.body?.password;
+  if (!email) return invalid(res);
   try {
-    const user = await User.findById(req.user._id).select("-password");
-    if (user) {
-      res.json(user);
-    } else {
-      res.status(404).json({ message: "User not found" });
+    if (
+      typeof password === "string" &&
+      password.length &&
+      Buffer.byteLength(password) <= 72
+    ) {
+      const user = await User.findOne({ email });
+      if (!user || !(await bcrypt.compare(password, user.password)))
+        return invalid(res);
+      return res.json(session(user));
     }
-  } catch (error) {
-    res.status(500).json({ message: error.message });
+    if (password !== undefined || !localCodes()) return invalid(res);
+    const otp = String(randomInt(100000, 1000000));
+    const user = await User.findOneAndUpdate(
+      { email },
+      {
+        $set: {
+          otp: digest(email, otp),
+          otpExpires: new Date(Date.now() + 600000),
+        },
+      },
+    );
+    if (user) console.info("Development-only sign-in code:", otp);
+    res.json({ message: "Check the development terminal for a code." });
+  } catch {
+    unavailable(res);
   }
-};
+}
+
+export async function verifyOtp(req, res) {
+  const email = emailOf(req.body?.email),
+    otp = req.body?.otp;
+  if (
+    !localCodes() ||
+    !email ||
+    typeof otp !== "string" ||
+    !/^\d{6}$/.test(otp)
+  )
+    return invalid(res);
+  try {
+    const user = await User.findOneAndUpdate(
+      { email, otp: digest(email, otp), otpExpires: { $gt: new Date() } },
+      { $unset: { otp: 1, otpExpires: 1 } },
+    );
+    if (!user) return invalid(res);
+    res.json(session(user));
+  } catch {
+    unavailable(res);
+  }
+}
+
+export function getUserProfile(req, res) {
+  res.json(req.user);
+}

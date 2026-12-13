@@ -21,7 +21,7 @@ const pinSchema = new mongoose.Schema(
       required: true,
     },
   },
-  { timestamps: true }
+  { timestamps: true },
 );
 
 const Pin = mongoose.model("Pin", pinSchema);
